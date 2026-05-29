@@ -1,6 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.ext.asyncio import AsyncSession
+"""Workflow CRUD + real multi-agent execution via WorkflowExecutor."""
+
+import asyncio
+import uuid
+from datetime import datetime
+from typing import Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.db.database import get_db
 from app.models.workflow import Workflow, WorkflowRun, WorkflowStatus
 from app.schemas.workflow import (
@@ -8,11 +16,11 @@ from app.schemas.workflow import (
     WorkflowResponse, WorkflowListResponse,
     WorkflowRunCreate, WorkflowRunResponse,
 )
-import uuid
-from datetime import datetime
 
 router = APIRouter(prefix="/workflows", tags=["Workflows"])
 
+
+# ─── Workflow CRUD ─────────────────────────────────────────────────────────────
 
 @router.post("/", response_model=WorkflowResponse, status_code=status.HTTP_201_CREATED)
 async def create_workflow(payload: WorkflowCreate, db: AsyncSession = Depends(get_db)):
@@ -37,7 +45,11 @@ async def list_workflows(
         count_query = count_query.where(Workflow.is_template == True)
 
     total = (await db.execute(count_query)).scalar_one()
-    items = (await db.execute(query.offset(skip).limit(limit).order_by(Workflow.created_at.desc()))).scalars().all()
+    items = (
+        await db.execute(
+            query.offset(skip).limit(limit).order_by(Workflow.created_at.desc())
+        )
+    ).scalars().all()
     return WorkflowListResponse(total=total, items=list(items))
 
 
@@ -74,13 +86,68 @@ async def delete_workflow(workflow_id: str, db: AsyncSession = Depends(get_db)):
     await db.delete(workflow)
 
 
-@router.post("/{workflow_id}/runs", response_model=WorkflowRunResponse, status_code=201)
+# ─── Workflow Runs ─────────────────────────────────────────────────────────────
+
+async def _run_workflow_background(run_id: str) -> None:
+    """
+    Background coroutine: opens its own DB session and executes the workflow.
+    Uses a fresh session so it doesn't share state with the HTTP request session.
+    """
+    from app.db.database import AsyncSessionLocal
+    from app.services.workflow_executor import WorkflowExecutor
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            try:
+                await WorkflowExecutor.execute(run_id, session)
+            except Exception as exc:
+                # Last-resort: mark run as failed so it doesn't hang in 'pending'
+                from app.models.workflow import WorkflowRun, WorkflowRunStatus
+                result = await session.execute(
+                    select(WorkflowRun).where(WorkflowRun.id == run_id)
+                )
+                run = result.scalar_one_or_none()
+                if run:
+                    run.status = WorkflowRunStatus.failed
+                    run.error_message = f"Unexpected executor error: {exc}"
+                    run.completed_at = datetime.utcnow()
+                raise
+
+
+@router.post(
+    "/{workflow_id}/runs",
+    response_model=WorkflowRunResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Trigger a workflow run (real multi-agent execution)",
+)
 async def trigger_workflow_run(
-    workflow_id: str, payload: WorkflowRunCreate, db: AsyncSession = Depends(get_db)
+    workflow_id: str,
+    payload: WorkflowRunCreate,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
 ):
+    """
+    Creates a WorkflowRun record and immediately dispatches execution as an
+    asyncio background task.  Returns the run (status=pending) right away so
+    the UI can start polling for updates.
+    """
     result = await db.execute(select(Workflow).where(Workflow.id == workflow_id))
-    if not result.scalar_one_or_none():
+    workflow = result.scalar_one_or_none()
+    if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found")
+
+    # Basic pre-flight: warn if graph is empty
+    nodes = (workflow.graph_definition or {}).get("nodes", [])
+    agent_nodes = [n for n in nodes if n.get("type") == "agent"]
+    if not agent_nodes:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This workflow has no agent nodes. "
+                "Open the Workflow Builder, drag agents onto the canvas, "
+                "connect them, and save before running."
+            ),
+        )
 
     run = WorkflowRun(
         id=str(uuid.uuid4()),
@@ -91,11 +158,18 @@ async def trigger_workflow_run(
     db.add(run)
     await db.flush()
     await db.refresh(run)
-    # TODO: dispatch to Celery task in Phase 3
+
+    # Dispatch real execution as a background task (non-blocking)
+    background_tasks.add_task(_run_workflow_background, run.id)
+
     return run
 
 
-@router.get("/{workflow_id}/runs", response_model=list[WorkflowRunResponse])
+@router.get(
+    "/{workflow_id}/runs",
+    response_model=list[WorkflowRunResponse],
+    summary="List all runs for a workflow",
+)
 async def list_workflow_runs(workflow_id: str, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(WorkflowRun)
@@ -103,3 +177,30 @@ async def list_workflow_runs(workflow_id: str, db: AsyncSession = Depends(get_db
         .order_by(WorkflowRun.created_at.desc())
     )
     return result.scalars().all()
+
+
+@router.get(
+    "/{workflow_id}/runs/{run_id}",
+    response_model=WorkflowRunResponse,
+    summary="Get a specific workflow run (poll for status updates)",
+)
+async def get_workflow_run(
+    workflow_id: str,
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Poll this endpoint every 2-3 seconds after triggering a run.
+    Status transitions: pending → running → completed | failed
+    The output_data field is populated when status == completed.
+    """
+    result = await db.execute(
+        select(WorkflowRun).where(
+            WorkflowRun.id == run_id,
+            WorkflowRun.workflow_id == workflow_id,
+        )
+    )
+    run = result.scalar_one_or_none()
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run

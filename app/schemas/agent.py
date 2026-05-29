@@ -17,7 +17,7 @@ class AgentBase(BaseModel):
 
     # Capabilities
     tools: list[str] = Field(default_factory=list, examples=[["web_search", "calculator"]])
-    skills: list[dict] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
     guardrails: dict = Field(default_factory=dict)
 
     # Memory
@@ -51,7 +51,7 @@ class AgentUpdate(BaseModel):
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(None, ge=1, le=128000)
     tools: Optional[list[str]] = None
-    skills: Optional[list[dict]] = None
+    skills: Optional[list[str]] = None
     guardrails: Optional[dict] = None
     memory_enabled: Optional[bool] = None
     memory_config: Optional[dict] = None

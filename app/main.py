@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.db.database import init_db
 from app.api import api_router
+from app.services.seeder import seed_templates
+from app.services.scheduler import start_scheduler, shutdown_scheduler, sync_scheduler_jobs
 
 
 @asynccontextmanager
@@ -12,9 +14,29 @@ async def lifespan(app: FastAPI):
     # Startup: create DB tables
     await init_db()
     print(f"✅  Database initialized")
+    
+    # Seed workflow templates and default template agents
+    try:
+        await seed_templates()
+    except Exception as e:
+        print(f"⚠️  Template seeding failed: {e}")
+        
+    # Start the agent scheduler
+    try:
+        start_scheduler()
+        await sync_scheduler_jobs()
+    except Exception as e:
+        print(f"⚠️  Scheduler startup failed: {e}")
+        
     yield
-    # Shutdown: nothing special needed
+    
+    # Shutdown: stop the scheduler
+    try:
+        shutdown_scheduler()
+    except Exception as e:
+        print(f"⚠️  Scheduler shutdown failed: {e}")
     print("👋  Shutting down")
+
 
 
 app = FastAPI(
